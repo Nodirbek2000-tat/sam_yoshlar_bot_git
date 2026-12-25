@@ -6,7 +6,7 @@ import types
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 try:
     import telethon                                             # noqa: F401
@@ -39,9 +39,11 @@ class FakeGroup:
         self.stuck = set(stuck)            # hech qachon o'chmaydigan xabarlar
         self.ignore = ignore               # xatosiz javob beradi, lekin o'chirmaydi
         self.calls = []
+        self.reads = 0
 
     async def get_messages(self, chat, ids):
         assert len(ids) <= 100
+        self.reads += 1
         return [self.messages.get(number) for number in ids]
 
     async def delete_messages(self, chat, ids):
@@ -79,10 +81,10 @@ class CleanOldJoinsTests(unittest.IsolatedAsyncioTestCase):
         sleep.start()
         self.addCleanup(sleep.stop)
 
-    async def run_with(self, fake, *answers):
+    async def run_with(self, fake, *answers, days=None):
         screen = io.StringIO()
         with patch('builtins.input', side_effect=list(answers)) as asked, redirect_stdout(screen):
-            await tool.clean(fake, 'chat', now=NOW)
+            await tool.clean(fake, 'chat', now=NOW, days=days)
         self.screen = screen.getvalue()
         self.assertEqual(asked.call_count, len(answers))
         return fake
@@ -135,6 +137,32 @@ class CleanOldJoinsTests(unittest.IsolatedAsyncioTestCase):
         fake.messages = {n: m for n, m in fake.messages.items() if n <= 300}
         await self.run_with(fake, '')
         self.assertIn("Diqqat", self.screen)
+
+    async def test_last_days_only_touches_that_period_and_is_quick(self):
+        # Har 10 daqiqada bitta xabar, 20 000 ta: 7 kun = oxirgi 1008 ta
+        def big():
+            return FakeGroup({n: types.SimpleNamespace(
+                id=n, date=NOW - timedelta(minutes=10 * (20_000 - n)),
+                action=service('MessageActionChatJoinedByLink') if n % 2 else None)
+                for n in range(1, 20_001)})
+        since = NOW - timedelta(days=7)
+        wanted = {n for n, m in big().messages.items() if m.action and m.date >= since}
+
+        fake = await self.run_with(big(), 'ha', str(len(wanted) - 1), days=7)
+        self.assertEqual(set(big().messages) - set(fake.messages), wanted)
+
+        counted = await self.run_with(big(), '', days=7)
+        self.assertLess(counted.reads, 60)                      # butun guruh — 200 dan ko'p
+        self.assertNotIn("Diqqat", self.screen)
+
+    async def test_keys_pressed_while_waiting_do_not_answer_the_question(self):
+        order, termios, stdin = [], MagicMock(), MagicMock()
+        termios.tcflush.side_effect = lambda *args: order.append('tozalandi')
+        stdin.isatty.return_value = True
+        with patch.dict(sys.modules, termios=termios), patch.object(tool.sys, 'stdin', stdin), \
+                patch('builtins.input', side_effect=lambda text: order.append('savol') or 'ha'):
+            self.assertTrue(tool.confirmed("Savol?", 'ha'))
+        self.assertEqual(order, ['tozalandi', 'savol'])
 
     async def test_says_nothing_to_clean_in_a_clean_group(self):
         fake = group()
