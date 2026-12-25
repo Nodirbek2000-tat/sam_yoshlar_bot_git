@@ -17,6 +17,7 @@ from keyboards.inline.admin import (ad_buttons_markup, ad_confirm, admin_menu, b
 from loader import bot, dp
 from states.admin import AdState, ChannelState
 from utils import site_api
+from utils.cleaner import cleaned_chats
 
 #: Kanalda bot shu huquqda bo'lsa a'zolikni tekshira oladi
 ADMIN_STATUSES = ('administrator', 'creator')
@@ -237,6 +238,7 @@ async def delete_channel(call: types.CallbackQuery):
 
     channel_id = call.data.rsplit(':', 1)[-1]
     ok, payload = await site_api.remove_channel(channel_id)
+    cleaned_chats.reset()
     await call.answer("O'chirildi" if ok else "O'chirib bo'lmadi")
 
     channels = await site_api.get_channels(only_active=False)

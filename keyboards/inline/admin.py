@@ -20,7 +20,7 @@ def back_menu() -> InlineKeyboardMarkup:
 
 
 def channels_menu(channels) -> InlineKeyboardMarkup:
-    """Har bir kanal — o'chirish tugmasi; tepada qo'shish."""
+    """Har bir kanal — ro'yxatdan o'chirish tugmasi; pastda qo'shish va tozalash."""
     keyboard = InlineKeyboardMarkup(row_width=1)
 
     for channel in channels:
@@ -31,7 +31,25 @@ def channels_menu(channels) -> InlineKeyboardMarkup:
         ))
 
     keyboard.add(InlineKeyboardButton("➕ Kanal qo'shish", callback_data='admin:channel_add'))
+    if channels:
+        keyboard.add(InlineKeyboardButton("🧹 Ortiqcha xabarlarni o'chirish",
+                                          callback_data='admin:clean'))
     keyboard.add(InlineKeyboardButton("⬅️ Orqaga", callback_data='admin:menu'))
+    return keyboard
+
+
+def cleaning_menu(channels) -> InlineKeyboardMarkup:
+    """Qaysi guruhda «qo'shildi / chiqib ketdi» xabarlari o'chirilsin: ✅ — yoqilgan."""
+    keyboard = InlineKeyboardMarkup(row_width=1)
+
+    for channel in channels:
+        enabled = bool(channel.get('clean_service'))
+        keyboard.add(InlineKeyboardButton(
+            f"{'✅' if enabled else '⬜️'} {channel['title']}",
+            callback_data=f"admin:clean_set:{channel['id']}:{0 if enabled else 1}",
+        ))
+
+    keyboard.add(InlineKeyboardButton("⬅️ Orqaga", callback_data='admin:channels'))
     return keyboard
 
 

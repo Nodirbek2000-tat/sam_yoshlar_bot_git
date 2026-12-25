@@ -144,6 +144,21 @@ async def remove_channel(channel_id):
     return await _request('DELETE', f"{CHANNELS_PATH}{channel_id}/")
 
 
+async def set_channel_cleaning(channel_id, enabled):
+    """Guruhda «qo'shildi / chiqib ketdi» xabarlarini o'chirishni yoqadi yoki to'xtatadi."""
+    return await _request('POST', f"{CHANNELS_PATH}{channel_id}/",
+                          json={'clean_service': bool(enabled)})
+
+
+async def get_cleaned_chat_ids():
+    """Tozalash yoqilgan guruhlar. Sayt javob bermasa — `None` (bo'sh ro'yxat emas)."""
+    ok, payload = await _request('GET', CHANNELS_PATH)
+    if not ok:
+        return None
+    return {item['chat_id'] for item in payload.get('results', [])
+            if item.get('clean_service')}
+
+
 async def record_joins(telegram_id, chat_ids):
     """Obuna tekshiruvidan o'tganda — kim qaysi kanalga qo'shilgani yoziladi."""
     return await _request('POST', JOINS_PATH,
