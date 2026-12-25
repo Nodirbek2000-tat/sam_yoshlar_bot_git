@@ -1,6 +1,7 @@
 """Admin menyusi va majburiy obuna tugmalari."""
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
+                           KeyboardButtonRequestChat, ReplyKeyboardMarkup)
 
 
 def admin_menu() -> InlineKeyboardMarkup:
@@ -20,7 +21,7 @@ def back_menu() -> InlineKeyboardMarkup:
 
 
 def channels_menu(channels) -> InlineKeyboardMarkup:
-    """Har bir kanal — ro'yxatdan o'chirish tugmasi; pastda qo'shish va tozalash."""
+    """Har bir kanal — ro'yxatdan chiqarish tugmasi (avval so'raydi); pastda qo'shish va tozalash."""
     keyboard = InlineKeyboardMarkup(row_width=1)
 
     for channel in channels:
@@ -35,6 +36,28 @@ def channels_menu(channels) -> InlineKeyboardMarkup:
         keyboard.add(InlineKeyboardButton("🧹 Ortiqcha xabarlarni o'chirish",
                                           callback_data='admin:clean'))
     keyboard.add(InlineKeyboardButton("⬅️ Orqaga", callback_data='admin:menu'))
+    return keyboard
+
+
+def confirm_remove(channel_id) -> InlineKeyboardMarkup:
+    """Ro'yxatdan chiqarishni tasdiqlash. `channel_del` eski xabarlarda ham bor — u faqat so'raydi."""
+    keyboard = InlineKeyboardMarkup(row_width=1)
+    keyboard.add(
+        InlineKeyboardButton("🗑 Ha, ro'yxatdan chiqarilsin",
+                             callback_data=f"admin:channel_drop:{channel_id}"),
+        InlineKeyboardButton("⬅️ Yo'q, qolsin", callback_data='admin:channels'),
+    )
+    return keyboard
+
+
+def pick_group() -> ReplyKeyboardMarkup:
+    """Telegram'ning o'z oynasi: bot qo'shilgan guruhlardan birini tanlash.
+
+    Yopiq guruhda `@nomi` yo'q, undan post forward qilib ham bo'lmaydi.
+    """
+    keyboard = ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+    keyboard.add(KeyboardButton("👥 Guruhni tanlash", request_chat=KeyboardButtonRequestChat(
+        request_id=1, chat_is_channel=False, bot_is_member=True)))
     return keyboard
 
 

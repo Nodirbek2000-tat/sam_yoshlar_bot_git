@@ -5,6 +5,7 @@ Ishga tushirish: python -m unittest discover -s tests -t .
 """
 
 import asyncio
+import json as jsonlib
 import os
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -14,7 +15,7 @@ os.environ['ADMINS'] = '111'
 
 from aiogram import Bot, Dispatcher, types                      # noqa: E402
 from aiogram.utils.exceptions import (MessageCantBeDeleted, NetworkError,  # noqa: E402
-                                      RetryAfter)
+                                      RetryAfter, TelegramAPIError)
 
 import filters, handlers, middlewares                           # noqa: E402,E401,F401
 from loader import bot, dp                                      # noqa: E402
@@ -53,17 +54,20 @@ class CleanerTests(unittest.IsolatedAsyncioTestCase):
             {'id': 3, 'chat_id': CHANNEL, 'title': "Kanal", 'clean_service': False,
              'is_active': True, 'joined': 0},
         ]
-        self.saved = []
+        self.saved, self.added, self.removed = [], [], []
         self.telegram = []            # Telegram'ga ketgan hamma so'rov
         self.gone = []                # haqiqatan o'chgan xabarlar
         self.delete_errors = []       # deleteMessage shu xatolarni navbat bilan qaytaradi
         self.can_delete = True
+        self.can_invite = True
 
         self.sleep = AsyncMock()
+        dp.storage.data.clear()       # holatlar testdan testga o'tmasin
         cleaner.cleaned_chats.__init__()
         cleaner.delete_slots = asyncio.Semaphore(cleaner.DELETE_AT_ONCE)
         for item in (patch.object(bot, 'request', self.fake_telegram),
                      patch('utils.site_api._request', self.fake_site),
+                     patch.object(dp, 'throttle', AsyncMock()),   # «juda tez» himoyasi alohida
                      patch('utils.cleaner.asyncio.sleep', self.sleep)):
             item.start()
             self.addCleanup(item.stop)
@@ -73,6 +77,15 @@ class CleanerTests(unittest.IsolatedAsyncioTestCase):
             return False, {'error': 'tarmoq'}
         if path.endswith('/admin/'):
             return True, {'ok': True, 'is_admin': False}
+        if method == 'POST' and path.endswith('/kanallar/'):
+            self.added.append(json)
+            return True, {'ok': True, 'channel': {'title': json['title']}}
+        if method == 'DELETE':
+            row_id = int(path.rstrip('/').rsplit('/', 1)[-1])
+            self.removed.append(row_id)
+            title = next(row['title'] for row in self.rows if row['id'] == row_id)
+            self.rows = [row for row in self.rows if row['id'] != row_id]
+            return True, {'ok': True, 'deleted': True, 'title': title}
         if method == 'GET':
             return True, {'ok': True, 'results': [dict(row) for row in self.rows]}
         row_id = int(path.rstrip('/').rsplit('/', 1)[-1])
@@ -88,19 +101,26 @@ class CleanerTests(unittest.IsolatedAsyncioTestCase):
             raise self.delete_errors.pop(0)
         if method == 'deleteMessage':
             self.gone.append(data['message_id'])
+        if method == 'exportChatInviteLink':
+            if not self.can_invite:
+                raise TelegramAPIError('not enough rights')
+            return 'https://t.me/+abc'
+        if method == 'getMe':
+            return {'id': bot.id, 'is_bot': True, 'first_name': "Bot"}
         if method == 'getChat':
             kind = 'channel' if data['chat_id'] == CHANNEL else 'supergroup'
             return {'id': data['chat_id'], 'type': kind, 'title': "Guruh"}
         if method == 'getChatMember':
             return {'status': 'administrator', 'can_delete_messages': self.can_delete,
                     'user': {'id': bot.id, 'is_bot': True, 'first_name': "Bot"}}
-        if method == 'editMessageText':
+        if method in ('editMessageText', 'sendMessage'):
             return {'message_id': 5, 'date': 1, 'chat': {'id': ADMIN, 'type': 'private'}}
         return True
 
     async def feed(self, update):
         self.telegram.clear()
-        await dp.process_update(types.Update(**update))
+        # Haqiqiy botdagidek har xabar alohida vazifada: aiogram holatni kontekstda eslab qoladi
+        await asyncio.create_task(dp.process_update(types.Update(**update)))
         return list(self.telegram)
 
     def deleted(self):
@@ -222,11 +242,77 @@ class CleanerTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(self.alert()), 200)
         self.assertEqual(self.saved, [])
 
+    async def test_bin_button_asks_before_removing(self):
+        # Chatdagi eski xabarlarda ham shu tugma bor — u ham endi faqat so'raydi
+        sent = await self.feed(press('admin:channel_del:1'))
+        self.assertEqual(self.removed, [])
+        question = next(data for method, data in sent if method == 'editMessageText')
+        self.assertIn("Belgilangan", question['text'])
+        self.assertIn('admin:channel_drop:1', question['reply_markup'])
+        self.assertIn("xabarlarini o'chirish ham to'xtaydi", question['text'])
+
+        await self.feed(press('admin:channels'))                # «Yo'q, qolsin»
+        self.assertEqual(self.removed, [])
+
+        await self.feed(press('admin:channel_drop:1'))          # «Ha»
+        self.assertEqual(self.removed, [1])
+
+    async def test_cleaning_menu_never_removes_a_group(self):
+        for data in ('admin:clean', 'admin:clean_set:1:0', 'admin:clean_set:2:1'):
+            await self.feed(press(data))
+        self.assertEqual(self.removed, [])
+        self.assertEqual(len(self.rows), 3)
+
+    def picked(self, user_id=ADMIN):
+        return {'update_id': 3, 'message': {
+            'message_id': 8, 'date': 1, 'chat_shared': {'request_id': 1, 'chat_id': UNMARKED},
+            'from': {'id': user_id, 'is_bot': False, 'first_name': "Admin"},
+            'chat': {'id': user_id, 'type': 'private', 'first_name': "Admin"}}}
+
+    async def test_group_is_added_with_the_picker(self):
+        sent = await self.feed(press('admin:channel_add'))
+        keyboard = next(jsonlib.loads(data['reply_markup']) for method, data in sent
+                        if method == 'sendMessage')
+        self.assertEqual(keyboard['keyboard'][0][0]['request_chat'],
+                         {'request_id': 1, 'chat_is_channel': False, 'bot_is_member': True})
+
+        await self.feed(self.picked())
+        self.assertEqual([item['chat_id'] for item in self.added], [UNMARKED])
+        self.assertEqual(self.added[0]['invite_link'], 'https://t.me/+abc')
+
+        # Bosqich tugagan: ekranda qolib ketgan tugma ham, begona odam ham qo'sha olmaydi
+        self.added.clear()
+        sent = await self.feed(self.picked())
+        self.assertIn("Kanal qo'shish", sent[-1][1]['text'])
+        self.assertEqual(await self.feed(self.picked(user_id=STRANGER)), [])
+        self.assertEqual(self.added, [])
+
+    async def test_group_without_any_link_is_not_made_mandatory(self):
+        self.can_invite = False
+        await self.feed(press('admin:channel_add'))
+        sent = await self.feed(self.picked())
+        self.assertIn("Invite users via link", sent[-1][1]['text'])
+        self.assertEqual(self.added, [])
+
+    async def test_cancel_works_while_waiting_for_a_channel_or_an_ad(self):
+        cancel = {'update_id': 4, 'message': {
+            'message_id': 9, 'date': 1, 'text': '/bekor',
+            'entities': [{'type': 'bot_command', 'offset': 0, 'length': 6}],
+            'from': {'id': ADMIN, 'is_bot': False, 'first_name': "Admin"},
+            'chat': {'id': ADMIN, 'type': 'private', 'first_name': "Admin"}}}
+        for data in ('admin:channel_add', 'admin:ad'):
+            with self.subTest(data=data):
+                await self.feed(press(data))
+                sent = await self.feed(cancel)
+                self.assertEqual([body.get('text') for _, body in sent], ["Bekor qilindi."])
+
     async def test_stranger_cannot_change_anything(self):
-        for data in ('admin:clean', 'admin:clean_set:2:1'):
+        for data in ('admin:clean', 'admin:clean_set:2:1', 'admin:channel_del:1',
+                     'admin:channel_drop:1'):
             sent = await self.feed(press(data, user_id=STRANGER))
             self.assertEqual([method for method, _ in sent], ['answerCallbackQuery'])
         self.assertEqual(self.saved, [])
+        self.assertEqual(self.removed, [])
 
 
 if __name__ == '__main__':

@@ -5,6 +5,7 @@ Admin bo'lmaganga bot javob ham bermaydi: panel borligi bilinmasin.
 """
 
 import asyncio
+import html
 
 from aiogram import types
 from aiogram.dispatcher import FSMContext
@@ -13,11 +14,11 @@ from aiogram.utils.exceptions import (BotBlocked, ChatNotFound, RetryAfter,
 
 from data import config
 from keyboards.inline.admin import (ad_buttons_markup, ad_confirm, admin_menu, back_menu,
-                                    channels_menu)
+                                    channels_menu, confirm_remove, pick_group)
 from loader import bot, dp
 from states.admin import AdState, ChannelState
 from utils import site_api
-from utils.cleaner import cleaned_chats
+from utils.cleaner import GROUP_TYPES, cleaned_chats
 
 #: Kanalda bot shu huquqda bo'lsa a'zolikni tekshira oladi
 ADMIN_STATUSES = ('administrator', 'creator')
@@ -66,6 +67,18 @@ async def back_to_menu(call: types.CallbackQuery, state: FSMContext):
     await call.message.edit_text("🛠 <b>Admin panel</b>\n\nKerakli bo'limni tanlang:",
                                  reply_markup=admin_menu())
     await call.answer()
+
+
+# --------------------------------------------------------------------------
+# Bekor qilish — «istalgan xabar» kutadigan bosqichlardan oldin turishi shart
+# --------------------------------------------------------------------------
+
+@dp.message_handler(commands=['bekor'], state='*')
+async def cancel(message: types.Message, state: FSMContext):
+    if await state.get_state() is None:
+        return
+    await state.finish()
+    await message.answer("Bekor qilindi.", reply_markup=types.ReplyKeyboardRemove())
 
 
 # --------------------------------------------------------------------------
@@ -118,7 +131,8 @@ async def show_stats(call: types.CallbackQuery):
         lines += ["", "<b>Kanallar</b>"]
         for channel in data['channels']:
             mark = '' if channel['is_active'] else ' (o\'chiq)'
-            lines.append(f"• {channel['title']}{mark} — <b>{channel['joined']}</b> ta qo'shilgan")
+            title = html.escape(channel['title'], quote=False)
+            lines.append(f"• {title}{mark} — <b>{channel['joined']}</b> ta qo'shilgan")
 
     last = data['broadcasts'].get('last')
     if last:
@@ -141,7 +155,7 @@ async def show_channels(call: types.CallbackQuery, state: FSMContext):
 
     text = ("📢 <b>Majburiy kanallar</b>\n\n"
             "Bu kanallarga obuna bo'lmagan odamga bot kod bermaydi.\n"
-            "Kanal nomini bossangiz — ro'yxatdan o'chadi.")
+            "Ro'yxatdan chiqarish uchun kanal nomini bosing — bot avval so'raydi.")
     if not channels:
         text += "\n\n<i>Hozircha kanal qo'shilmagan.</i>"
 
@@ -163,7 +177,31 @@ async def ask_channel(call: types.CallbackQuery):
         "Bekor qilish — /bekor",
         reply_markup=back_menu(),
     )
+    await call.message.answer("Guruh bo'lsa — pastdagi tugma bilan tanlang 👇",
+                              reply_markup=pick_group())
     await call.answer()
+
+
+@dp.message_handler(state='*', content_types=types.ContentType.CHAT_SHARED)
+async def group_picked(message: types.Message, state: FSMContext):
+    """«👥 Guruhni tanlash» orqali tanlangan guruh."""
+    if await deny(message):
+        return
+    if await state.get_state() != ChannelState.waiting_channel.state:
+        # Eski klaviatura ekranda qolib ketgan — bilmasdan guruh qo'shilib qolmasin
+        await message.answer("Avval «➕ Kanal qo'shish» ni bosing.",
+                             reply_markup=types.ReplyKeyboardRemove())
+        return
+
+    # aiogram 2.25 da ChatShared.chat_id maydoni yo'q — xom qiymatdan olamiz
+    chat_id = message.chat_shared.values.get('chat_id')
+    try:
+        chat = await bot.get_chat(chat_id)
+    except TelegramAPIError:
+        await message.answer("❌ Bot bu guruhga kira olmadi. Uni guruhga <b>admin</b> "
+                             "qilib qo'ying va qaytadan tanlang.")
+        return
+    await register_channel(message, chat, state)
 
 
 @dp.message_handler(state=ChannelState.waiting_channel,
@@ -187,6 +225,11 @@ async def save_channel(message: types.Message, state: FSMContext):
         await message.answer("Kanaldan post forward qiling yoki @nomini yozing.")
         return
 
+    await register_channel(message, chat, state)
+
+
+async def register_channel(message: types.Message, chat: types.Chat, state: FSMContext):
+    """Bot admin ekanini tekshiradi va kanal yoki guruhni ro'yxatga qo'shadi."""
     # Bot o'sha kanalda admin bo'lmasa — a'zolikni tekshira olmaydi
     try:
         me = await bot.get_me()
@@ -211,6 +254,13 @@ async def save_channel(message: types.Message, state: FSMContext):
         except TelegramAPIError:
             invite_link = ''
 
+    # Havolasiz qo'shilsa, yangi odam obuna bo'la olmaydi va kodsiz qoladi
+    if not invite_link and not chat.username:
+        await message.answer(
+            "❌ Bot taklif havolasini ola olmadi.\n\n"
+            "Botga <b>«Invite users via link»</b> huquqini bering va qaytadan tanlang.")
+        return
+
     ok, payload = await site_api.add_channel(
         chat_id=chat.id,
         title=chat.title or chat.full_name or 'Kanal',
@@ -226,12 +276,41 @@ async def save_channel(message: types.Message, state: FSMContext):
         return
 
     channels = await site_api.get_channels(only_active=False)
-    await message.answer(
-        f"✅ <b>{payload['channel']['title']}</b> majburiy kanallar ro'yxatiga qo'shildi.",
-        reply_markup=channels_menu(channels))
+    title = html.escape(payload['channel']['title'], quote=False)
+    await message.answer(f"✅ <b>{title}</b> majburiy kanallar ro'yxatiga qo'shildi.",
+                         reply_markup=types.ReplyKeyboardRemove())
+    text = "📢 <b>Majburiy kanallar</b>"
+    if chat.type in GROUP_TYPES:
+        text += ("\n\n«Qo'shildi / chiqib ketdi» xabarlari o'chib tursin desangiz — "
+                 "🧹 tugmasini bosib, guruhni belgilang.")
+    await message.answer(text, reply_markup=channels_menu(channels))
 
 
 @dp.callback_query_handler(lambda call: call.data.startswith('admin:channel_del:'), state='*')
+async def ask_remove_channel(call: types.CallbackQuery):
+    """Bir bosishda o'chib ketmasin — avval so'raymiz."""
+    if await deny(call):
+        return
+
+    channel_id = call.data.rsplit(':', 1)[-1]
+    channels = await site_api.get_channels(only_active=False)
+    channel = next((item for item in channels if str(item['id']) == channel_id), None)
+    if channel is None:
+        await call.answer("Ro'yxatda topilmadi. Orqaga qaytib, qayta kiring.", show_alert=True)
+        return
+
+    cleaning = ("Kirdi-chiqdi xabarlarini o'chirish ham to'xtaydi. "
+                if channel.get('clean_service') else '')
+    await call.message.edit_text(
+        f"❗️ <b>{html.escape(channel['title'], quote=False)}</b> ro'yxatdan chiqarilsinmi?\n\n"
+        "Bot unga obunani talab qilmay qo'yadi va "
+        f"«{channel['joined']} ta qo'shilgan» hisobi o'chadi. {cleaning}"
+        "Kanal yoki guruhning o'ziga tegmaydi.",
+        reply_markup=confirm_remove(channel_id))
+    await call.answer()
+
+
+@dp.callback_query_handler(lambda call: call.data.startswith('admin:channel_drop:'), state='*')
 async def delete_channel(call: types.CallbackQuery):
     if await deny(call):
         return
@@ -244,7 +323,8 @@ async def delete_channel(call: types.CallbackQuery):
     channels = await site_api.get_channels(only_active=False)
     text = "📢 <b>Majburiy kanallar</b>"
     if ok:
-        text += f"\n\n<i>{payload.get('title', '')} o'chirildi.</i>"
+        title = html.escape(payload.get('title', ''), quote=False)
+        text += f"\n\n<i>{title} ro'yxatdan chiqarildi.</i>"
     if not channels:
         text += "\n\n<i>Hozircha kanal qo'shilmagan.</i>"
 
@@ -402,15 +482,3 @@ async def send_ad(call: types.CallbackQuery, state: FSMContext):
         f"• Yetmadi: {failed}\n"
         f"• Jami: {len(ids)}",
         reply_markup=admin_menu())
-
-
-# --------------------------------------------------------------------------
-# Bekor qilish
-# --------------------------------------------------------------------------
-
-@dp.message_handler(commands=['bekor'], state='*')
-async def cancel(message: types.Message, state: FSMContext):
-    if await state.get_state() is None:
-        return
-    await state.finish()
-    await message.answer("Bekor qilindi.", reply_markup=types.ReplyKeyboardRemove())
